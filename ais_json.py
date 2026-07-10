@@ -2,97 +2,162 @@
 
 import warnings
 warnings.simplefilter(action='ignore', category=FutureWarning)
-from termcolor import colored
-from settings import URL, NAME
 import json
-import ais.stream
-import socket
 import datetime
+import time
+import random
 import requests
 
-IP = '127.0.0.1'
-PORT = 5000
+POSITION_TYPES = {1, 2, 3, 18}
+# aprs.fi ignores these message types, they do not have position information
+IGNORED_TYPES = {7, 10, 11, 12, 13, 15, 16, 20, 22, 23}
+POSITION_DEDUP_INTERVAL = 120  # seconds
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind((IP, PORT))
 
-while True:
+def parsed_to_ais_msg(parsed, rxtime=None):
+    """Convert a parsed AIS message dict to an ais_msg dict."""
+    if rxtime is None:
+        rxtime = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
 
-  for msg in ais.stream.decode(sock.makefile('r'),keep_nmea=True):
-    rxtime =  datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S") #YYYYMMDDHHMMSS
-    parsed = json.loads(json.dumps(msg))
-    
-    ais = {
+    ais_msg = {
             'msgtype': parsed['id'],
             'mmsi': parsed['mmsi'],
             'rxtime': rxtime
             }
 
     if 'x' in parsed:
-      ais['lon'] = parsed['x']
+      ais_msg['lon'] = round(parsed['x'], 6)
     if 'y' in parsed:
-      ais['lat'] = parsed['y']
+      ais_msg['lat'] = round(parsed['y'], 6)
     if 'sog' in parsed:
-      ais['speed'] = parsed['sog']
+      ais_msg['speed'] = parsed['sog']
     if 'cog' in parsed:
-      ais['course'] = parsed['cog']
+      ais_msg['course'] = parsed['cog']
     if 'true_heading' in parsed:
-      ais['heading'] = parsed['true_heading']
+      ais_msg['heading'] = parsed['true_heading']
     if 'nav_status' in parsed:
-      ais['status'] = parsed['nav_status']
+      ais_msg['status'] = parsed['nav_status']
     if 'type_and_cargo' in parsed:
-      ais['shiptype'] = parsed['type_and_cargo']
+      ais_msg['shiptype'] = parsed['type_and_cargo']
     if 'part_num' in parsed:
-      ais['partno'] = parsed['part_num']
+      ais_msg['partno'] = parsed['part_num']
     if 'callsign' in parsed:
-      ais['callsign'] = parsed['callsign']
+      ais_msg['callsign'] = parsed['callsign']
     if 'name' in parsed:
-      ais['shipname'] = parsed['name']
+      ais_msg['shipname'] = parsed['name']
     if 'vendor_id' in parsed:
-      ais['vendorid'] = parsed['vendor_id']
+      ais_msg['vendorid'] = parsed['vendor_id']
     if 'dim_a' in parsed:
-      ais['ref_front'] = parsed['dim_a']
+      ais_msg['ref_front'] = parsed['dim_a']
     if 'dim_c' in parsed:
-      ais['ref_left'] = parsed['dim_c']
+      ais_msg['ref_left'] = parsed['dim_c']
     if 'draught' in parsed:
-      ais['draught'] = parsed['draught']
+      ais_msg['draught'] = parsed['draught']
     if 'length' in parsed:
-      ais['length'] = parsed['length']
+      ais_msg['length'] = parsed['length']
     if 'width' in parsed:
-      ais['width'] = parsed['width']
+      ais_msg['width'] = parsed['width']
     if 'destination' in parsed:
-      ais['destination'] = parsed['destination']
+      ais_msg['destination'] = parsed['destination']
     if 'persons' in parsed:
-      ais['persons_on_board'] = parsed['persons']
+      ais_msg['persons_on_board'] = parsed['persons']
 
-    path = { 
-            "name": NAME, 
-            "url": URL }
+    return ais_msg
 
-    groups = { 
-            "path": [path], 
-            "msgs":[ais] }
-    
+
+def build_jsonais_batch(msgs, name, rxtime=None):
+    """Wrap a list of ais_msg dicts into a jsonais output structure."""
+    if rxtime is None:
+        rxtime = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
+
+    path = {
+            "name": name }
+
+    groups = {
+            "path": [path],
+            "msgs": msgs }
+
     output = {
             "encodetime": rxtime,
             "protocol": 'jsonais',
-            "groups":  [groups]
+            "groups": [groups]
             }
-    
-    post = json.dumps(output)
-   #print what's posted
-    print (post)
-    try:
-      r = requests.post(URL, files={'jsonais': (None, post)})
-      #dump non common packets for debugging
-      if parsed['id'] not in (1,2,3,4):
-        print ('Error')
-        print (colored('-- Uncommon packet recieved\n', 'red'))
-        print (colored('id:', 'green'), parsed['id'])
-        print (colored('NMEA:', 'green'), parsed['nmea'])
-        print (colored('Parsed:', 'green'), parsed)
-        print (colored('Post:', 'green'), post)
-        print (colored('Result:', 'green'), json.loads(r.text)['description'])
-    except requests.exceptions.RequestException as e:
-      print (e)
 
+    return output
+
+
+def parsed_to_jsonais(parsed, name, rxtime=None):
+    """Convert a parsed AIS message dict to a jsonais output dict."""
+    ais_msg = parsed_to_ais_msg(parsed, rxtime=rxtime)
+    return build_jsonais_batch([ais_msg], name, rxtime=rxtime)
+
+
+class AISCache:
+    def __init__(self, dedup_interval=POSITION_DEDUP_INTERVAL):
+        self.cache = {}              # (mmsi, msgtype) -> ais_msg
+        self.last_sent_pos = {}      # mmsi -> (lon, lat, monotonic_time)
+        self.dedup_interval = dedup_interval
+
+    def add(self, ais_msg):
+        if ais_msg['msgtype'] in IGNORED_TYPES:
+            return
+        key = (ais_msg['mmsi'], ais_msg['msgtype'])
+        self.cache[key] = ais_msg
+
+    def flush(self, now=None):
+        if now is None:
+            now = time.monotonic()
+        msgs = []
+        for (mmsi, msgtype), msg in self.cache.items():
+            if msgtype in POSITION_TYPES:
+                lon = round(msg.get('lon', 0), 6)
+                lat = round(msg.get('lat', 0), 6)
+                last = self.last_sent_pos.get(mmsi)
+                if last and last[0] == lon and last[1] == lat \
+                        and (now - last[2]) < self.dedup_interval:
+                    continue
+                self.last_sent_pos[mmsi] = (lon, lat, now)
+            msgs.append(msg)
+        self.cache.clear()
+        return msgs
+
+
+def post_jsonais(url, output):
+    """POST a jsonais output dict to the given URL. Returns the response."""
+    post = json.dumps(output)
+    print(post)
+    r = requests.post(url, files={'jsonais': (None, post)}, timeout=30)
+    return r
+
+
+if __name__ == '__main__':
+    from termcolor import colored
+    import ais.stream
+    import socket
+    from settings import URL, NAME
+
+    IP = '127.0.0.1'
+    PORT = 5000
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((IP, PORT))
+
+    cache = AISCache()
+    next_send = time.monotonic() + 28 + random.uniform(0, 4)
+
+    while True:
+      for msg in ais.stream.decode(sock.makefile('r'), keep_nmea=True):
+        parsed = json.loads(json.dumps(msg))
+        ais_msg = parsed_to_ais_msg(parsed)
+        cache.add(ais_msg)
+
+        now = time.monotonic()
+        if now >= next_send:
+          msgs = cache.flush(now)
+          if msgs:
+            output = build_jsonais_batch(msgs, NAME)
+            try:
+              post_jsonais(URL, output)
+            except requests.exceptions.RequestException as e:
+              print(e)
+          next_send = now + 28 + random.uniform(0, 4)
